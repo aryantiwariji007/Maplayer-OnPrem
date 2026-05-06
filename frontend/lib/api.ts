@@ -30,11 +30,14 @@ import type {
   PdfExtractResponse,
   PdfAnalyzeResponse,
   DynamicColumnDef,
+  NLQueryRequest,
+  NLQueryResponse,
+  CorrelationResponse,
 } from "@/types";
 
 const api = axios.create({
   baseURL: process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000",
-  timeout: 60000,
+  timeout: 5000000,
 });
 
 api.interceptors.response.use(
@@ -373,6 +376,14 @@ export const analyticsApi = {
     coverage_stats: Record<string, number>;
   }): Promise<{ headline: string; bullets: string[]; recommendation: string }> =>
     api.post("/analytics/compare-narrative", data).then((r) => r.data),
+
+  nlQuery: (data: NLQueryRequest): Promise<NLQueryResponse> =>
+    api.post("/analytics/nl-query", data).then((r) => r.data),
+
+  getCorrelations: (logicalDatasetId: string): Promise<CorrelationResponse> =>
+    api
+      .get(`/analytics/logical-datasets/${logicalDatasetId}/correlations`)
+      .then((r) => r.data),
 };
 
 // =============================
@@ -383,7 +394,7 @@ export const pdfApi = {
     const form = new FormData();
     form.append("file", file);
     form.append("page_num", String(pageNum));
-    return api.post("/pdf/preview", form, { timeout: 30000 }).then((r) => r.data);
+    return api.post("/pdf/preview", form, { timeout: 120000 }).then((r) => r.data);
   },
 
   analyzeTable: (
@@ -395,7 +406,7 @@ export const pdfApi = {
     form.append("file", file);
     form.append("page_num", String(pageNum));
     form.append("product_id", productId);
-    return api.post("/pdf/analyze", form, { timeout: 90000 }).then((r) => r.data);
+    return api.post("/pdf/analyze", form, { timeout: 5000000 }).then((r) => r.data);
   },
 
   extractData: (
@@ -412,7 +423,7 @@ export const pdfApi = {
     if (options.dynamicColumns)
       form.append("dynamic_columns_json", JSON.stringify(options.dynamicColumns));
     if (options.hint) form.append("hint", options.hint);
-    return api.post("/pdf/extract", form, { timeout: 120000 }).then((r) => r.data);
+    return api.post("/pdf/extract", form, { timeout: 5000000 }).then((r) => r.data);
   },
 };
 

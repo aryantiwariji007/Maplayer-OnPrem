@@ -3,7 +3,7 @@ from celery import Celery, chord, chain as celery_chain
 from sqlalchemy.orm import Session
 from .database import SessionLocal, engine
 from .models import (
-    UploadJob, LogicalDataset, DatasetProfile, DataAnomaly, TrendAnalysis, DatasetInsight,
+    UploadJob, LogicalDataset, LogicalDatasetMapping, DatasetProfile, DataAnomaly, TrendAnalysis, DatasetInsight,
     Dataset, DatasetFileProfile, DatasetFileAnomaly, DatasetFileInsight,
 )
 from .utils.json_utils import sanitize_nans
@@ -936,8 +936,45 @@ def profile_single_dataset(self, dataset_id: str) -> dict:
         if not ds:
             return {"error": f"Dataset {dataset_id} not found"}
 
+        # Determine which table to profile: prefer raw upload table, fall back to
+        # the mapped analytics table (raw is dropped after static schema materialization).
+        from sqlalchemy import inspect as sa_inspect
+        profile_table = ds.table_name
+        profile_filter = None  # None means no WHERE clause; a str means filter by dataset_id
+
+        if not sa_inspect(engine).has_table(ds.table_name):
+            # Raw table was dropped — find the analytics table
+            analytics_table = None
+            if ds.schema_type == "static" and ds.mapped_schema_name:
+                from .models import TargetSchema as _TS
+                ts = db.query(_TS).filter(
+                    _TS.product_id == ds.product_id,
+                    _TS.schema_name == ds.mapped_schema_name,
+                ).first()
+                if ts:
+                    analytics_table = f"mapped_{str(ts.id).replace('-', '_')}"
+            if not analytics_table:
+                mapping = db.query(LogicalDatasetMapping).filter(
+                    LogicalDatasetMapping.dataset_id == dataset_id
+                ).first()
+                if mapping:
+                    ld = db.query(LogicalDataset).filter(
+                        LogicalDataset.id == mapping.logical_dataset_id
+                    ).first()
+                    if ld:
+                        analytics_table = ld.table_name
+
+            if analytics_table and sa_inspect(engine).has_table(analytics_table):
+                profile_table = analytics_table
+                profile_filter = dataset_id
+            else:
+                return {"dataset_id": dataset_id, "columns_profiled": 0, "skipped_reason": "raw_table_dropped_no_analytics"}
+
         with engine.connect() as conn:
-            result = conn.execute(sa_text(f'SELECT * FROM "{ds.table_name}"'))
+            if profile_filter:
+                result = conn.execute(sa_text(f'SELECT * FROM "{profile_table}" WHERE dataset_id = :did'), {"did": profile_filter})
+            else:
+                result = conn.execute(sa_text(f'SELECT * FROM "{profile_table}"'))
             columns = list(result.keys())
             rows = result.fetchall()
 

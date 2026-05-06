@@ -56,12 +56,18 @@ def analytics_query(req: QueryRequest, db: Session = Depends(get_db)):
     product_tables = db.execute(
         select(Dataset.table_name).where(Dataset.product_id == req.product_id)
     ).scalars().all()
-    
+
     logical_tables = db.execute(
         select(LogicalDataset.table_name).where(LogicalDataset.product_id == req.product_id)
     ).scalars().all()
 
-    all_allowed_tables = product_tables + logical_tables
+    # Also allow mapped_ tables for static schemas belonging to this product
+    schema_ids = db.execute(
+        select(TargetSchema.id).where(TargetSchema.product_id == req.product_id)
+    ).scalars().all()
+    schema_tables = [f"mapped_{str(sid).replace('-', '_')}" for sid in schema_ids]
+
+    all_allowed_tables = product_tables + [t for t in logical_tables if t] + schema_tables
 
     if all_allowed_tables:
         lower_sql = sql.lower()
@@ -109,36 +115,42 @@ def preview_dataset(dataset_id: str, limit: int = 50, db: Session = Depends(get_
 @router.get("/logical-datasets/{logical_dataset_id}/preview")
 def preview_logical_dataset(logical_dataset_id: str, limit: int = 50, db: Session = Depends(get_db)):
     """
-    Return unified rows from a materialized logical dataset table.
+    Return unified rows from a materialized logical dataset or static schema table.
     """
+    # Try dynamic LogicalDataset first, fall back to static TargetSchema
     ld = db.execute(
         select(LogicalDataset).where(LogicalDataset.id == logical_dataset_id)
     ).scalars().first()
-    if not ld:
-        raise HTTPException(status_code=404, detail="Logical dataset not found")
 
-    # We join with the datasets table to get the human-readable filename for each row
+    if ld:
+        display_name = ld.dataset_name
+        table_name = ld.table_name
+    else:
+        schema = db.execute(
+            select(TargetSchema).where(TargetSchema.id == logical_dataset_id)
+        ).scalars().first()
+        if not schema:
+            raise HTTPException(status_code=404, detail="Logical dataset not found")
+        display_name = schema.schema_name
+        table_name = f"mapped_{str(schema.id).replace('-', '_')}"
+
     sql = f'''
-        SELECT d.file_name AS source_file, t.* 
-        FROM "{ld.table_name}" t
+        SELECT d.file_name AS source_file, t.*
+        FROM "{table_name}" t
         LEFT JOIN datasets d ON t.dataset_id = d.id
         LIMIT {min(limit, 500)}
     '''
     try:
         result = query_dataset(engine, sql)
-    except Exception as e:
-        # If table doesn't exist yet (no mappings), or query fails return empty rows
+    except Exception:
         return {
-            "logical_dataset": ld.dataset_name,
+            "logical_dataset": display_name,
             "columns": [],
             "row_count": 0,
             "rows": [],
             "message": "No data mapped yet."
         }
 
-    # Drop columns that are entirely NULL in this preview window — these are
-    # junk columns materialized from identity-mapped files that don't belong
-    # to this logical dataset's schema.
     rows = result["rows"]
     if rows:
         non_null_cols = [
@@ -151,8 +163,8 @@ def preview_logical_dataset(logical_dataset_id: str, limit: int = 50, db: Sessio
         non_null_cols = result["columns"]
 
     return sanitize_nans({
-        "logical_dataset": ld.dataset_name,
-        "table_name": ld.table_name,
+        "logical_dataset": display_name,
+        "table_name": table_name,
         "columns": non_null_cols,
         "row_count": len(rows),
         "rows": rows,
@@ -164,8 +176,13 @@ def preview_logical_dataset(logical_dataset_id: str, limit: int = 50, db: Sessio
 @router.post("/metrics")
 def create_metric(req: MetricCreateRequest, db: Session = Depends(get_db)):
     """Define a reusable semantic metric."""
+    is_schema_target = False
     if req.target_type == "logical":
         target = db.execute(select(LogicalDataset).where(LogicalDataset.id == req.target_id)).scalars().first()
+        if not target:
+            target = db.execute(select(TargetSchema).where(TargetSchema.id == req.target_id)).scalars().first()
+            if target:
+                is_schema_target = True
     else:
         target = db.execute(select(Dataset).where(Dataset.id == req.target_id)).scalars().first()
 
@@ -179,8 +196,9 @@ def create_metric(req: MetricCreateRequest, db: Session = Depends(get_db)):
     metric = Metric(
         product_id=req.product_id,
         metric_name=req.metric_name,
-        logical_dataset_id=req.target_id if req.target_type == "logical" else None,
+        logical_dataset_id=req.target_id if (req.target_type == "logical" and not is_schema_target) else None,
         dataset_id=req.target_id if req.target_type == "single" else None,
+        target_schema_id=req.target_id if is_schema_target else None,
         sql_expression=req.sql_expression,
         description=req.description,
     )
@@ -199,10 +217,11 @@ def list_metrics(product_id: str, db: Session = Depends(get_db)):
         {
             "id": m.id,
             "metric_name": m.metric_name,
-            "target_id": m.logical_dataset_id or m.dataset_id,
-            "target_type": "logical" if m.logical_dataset_id else "single",
+            "target_id": m.logical_dataset_id or m.dataset_id or m.target_schema_id,
+            "target_type": "logical" if m.logical_dataset_id else ("schema" if m.target_schema_id else "single"),
             "logical_dataset_id": m.logical_dataset_id,
             "dataset_id": m.dataset_id,
+            "target_schema_id": m.target_schema_id,
             "sql_expression": m.sql_expression,
             "description": m.description,
         }
@@ -256,12 +275,18 @@ def discover_metrics(target_id: str, target_type: str = "logical", db: Session =
         if ld:
             table_name = ld.table_name
             dataset_name = ld.dataset_name
+        else:
+            # Fall back to static TargetSchema (same as preview_logical_dataset)
+            schema = db.execute(select(TargetSchema).where(TargetSchema.id == target_id)).scalars().first()
+            if schema:
+                table_name = f"mapped_{str(schema.id).replace('-', '_')}"
+                dataset_name = schema.schema_name
     else:
         ds = db.execute(select(Dataset).where(Dataset.id == target_id)).scalars().first()
         if ds:
             table_name = ds.table_name
             dataset_name = ds.file_name
-    
+
     if not table_name:
         raise HTTPException(status_code=404, detail="Target dataset not found")
 
@@ -472,15 +497,23 @@ class BulkMetricSaveRequest(BaseModel):
 @router.post("/metrics/bulk-save")
 def bulk_save_metrics(req: BulkMetricSaveRequest, db: Session = Depends(get_db)):
     """Save multiple discovered metrics at once."""
+    is_schema_target = False
     if req.target_type == "logical":
         target = db.execute(
             select(LogicalDataset).where(LogicalDataset.id == req.target_id, LogicalDataset.product_id == req.product_id)
         ).scalars().first()
+        if not target:
+            # Fall back to static TargetSchema
+            target = db.execute(
+                select(TargetSchema).where(TargetSchema.id == req.target_id, TargetSchema.product_id == req.product_id)
+            ).scalars().first()
+            if target:
+                is_schema_target = True
     else:
         target = db.execute(
             select(Dataset).where(Dataset.id == req.target_id, Dataset.product_id == req.product_id)
         ).scalars().first()
-    
+
     if not target:
         raise HTTPException(status_code=404, detail="Target dataset not found or product_id mismatch")
 
@@ -490,8 +523,9 @@ def bulk_save_metrics(req: BulkMetricSaveRequest, db: Session = Depends(get_db))
             metric = Metric(
                 product_id=req.product_id,
                 metric_name=m["metric_name"],
-                logical_dataset_id=req.target_id if req.target_type == "logical" else None,
+                logical_dataset_id=req.target_id if (req.target_type == "logical" and not is_schema_target) else None,
                 dataset_id=req.target_id if req.target_type == "single" else None,
+                target_schema_id=req.target_id if is_schema_target else None,
                 sql_expression=m["sql_expression"],
                 description=m.get("description"),
             )
@@ -934,3 +968,106 @@ def compare_narrative(req: CompareNarrativeRequest):
     if not result:
         raise HTTPException(status_code=503, detail="AI narrative unavailable")
     return result
+
+
+# ── Natural Language → SQL ────────────────────────────────────────────────────
+
+class NLQueryRequest(BaseModel):
+    product_id: str
+    question: str
+    target_id: Optional[str] = None
+    target_type: Optional[str] = "logical"
+
+
+@router.post("/nl-query")
+def nl_query(req: NLQueryRequest, db: Session = Depends(get_db)):
+    """Translate a natural language question into SQL for the selected dataset."""
+    from ..services.gemini import nl_to_sql_with_ai
+
+    if not req.target_id:
+        raise HTTPException(status_code=400, detail="target_id is required")
+
+    if req.target_type == "logical":
+        ld = db.execute(
+            select(LogicalDataset).where(LogicalDataset.id == req.target_id)
+        ).scalars().first()
+        if not ld or not ld.table_name:
+            raise HTTPException(status_code=404, detail="Logical dataset not found")
+        table_name = ld.table_name
+    elif req.target_type == "single":
+        ds = db.execute(
+            select(Dataset).where(Dataset.id == req.target_id)
+        ).scalars().first()
+        if not ds:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+        table_name = ds.table_name
+    else:
+        raise HTTPException(status_code=400, detail="target_type must be 'logical' or 'single'")
+
+    columns = get_table_columns(engine, table_name)
+    if not columns:
+        raise HTTPException(status_code=400, detail="Could not retrieve columns for this dataset")
+
+    sql = nl_to_sql_with_ai(req.question, table_name, columns)
+    return {"sql": sql, "table_name": table_name, "columns": columns}
+
+
+# ── Correlation Matrix ────────────────────────────────────────────────────────
+
+@router.get("/logical-datasets/{logical_dataset_id}/correlations")
+def get_correlations(logical_dataset_id: str, db: Session = Depends(get_db)):
+    """Compute Pearson correlation matrix between all numeric columns."""
+    ld = db.execute(
+        select(LogicalDataset).where(LogicalDataset.id == logical_dataset_id)
+    ).scalars().first()
+    if not ld or not ld.table_name:
+        raise HTTPException(status_code=404, detail="Logical dataset not found")
+
+    # Get numeric columns from stored profile
+    profiles = db.execute(
+        select(DatasetProfile).where(DatasetProfile.logical_dataset_id == logical_dataset_id)
+    ).scalars().all()
+
+    numeric_cols = [p.column_name for p in profiles if p.mean_value is not None]
+
+    if len(numeric_cols) < 2:
+        return {"columns": numeric_cols, "matrix": []}
+
+    # Cap at 12 columns to keep query size manageable
+    numeric_cols = numeric_cols[:12]
+    n = len(numeric_cols)
+
+    # Build a single SELECT with all CORR(a, b) pairs
+    pair_exprs = []
+    for i in range(n):
+        for j in range(n):
+            col_a = numeric_cols[i].replace('"', '""')
+            col_b = numeric_cols[j].replace('"', '""')
+            pair_exprs.append(f'CORR("{col_a}", "{col_b}") AS "corr_{i}_{j}"')
+
+    sql = f'SELECT {", ".join(pair_exprs)} FROM "{ld.table_name}"'
+
+    try:
+        result = query_dataset(engine, sql)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Correlation computation failed: {str(e)}")
+
+    if not result["rows"]:
+        return {"columns": numeric_cols, "matrix": []}
+
+    row = result["rows"][0]
+    matrix = []
+    for i in range(n):
+        row_vals = []
+        for j in range(n):
+            if i == j:
+                row_vals.append(1.0)
+            else:
+                val = row.get(f"corr_{i}_{j}")
+                if val is None or (isinstance(val, float) and val != val):
+                    row_vals.append(None)
+                else:
+                    row_vals.append(round(float(val), 4))
+        matrix.append(row_vals)
+
+    return sanitize_nans({"columns": numeric_cols, "matrix": matrix})

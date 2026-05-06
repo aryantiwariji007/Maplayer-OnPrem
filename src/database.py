@@ -78,6 +78,17 @@ def _apply_migrations():
             END IF;
         END $$;
         """,
+        # Add target_schema_id to metrics to support static-schema metrics
+        """
+        DO $$ BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name='metrics' AND column_name='target_schema_id'
+            ) THEN
+                ALTER TABLE metrics ADD COLUMN target_schema_id VARCHAR REFERENCES target_schemas(id) ON DELETE CASCADE;
+            END IF;
+        END $$;
+        """,
     ]
     try:
         with engine.connect() as conn:

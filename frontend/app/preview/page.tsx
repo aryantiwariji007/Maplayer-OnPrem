@@ -5,7 +5,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ingestApi, analyticsApi } from "@/lib/api";
 import { useAppStore } from "@/store/useAppStore";
 import Header from "@/components/layout/Header";
-import InsightsPanel from "@/components/InsightsPanel";
 import type { PreviewData } from "@/types";
 import {
   Database, Layers, Loader2, Download, Eye, EyeOff,
@@ -280,8 +279,6 @@ export default function PreviewPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  // "data" shows the table; "insights" shows the analytics panel (only for unified logical datasets)
-  const [viewTab, setViewTab] = useState<"data" | "insights">("data");
   // Tracks which logical dataset folders are open
   const [expandedLogical, setExpandedLogical] = useState<Set<string>>(new Set());
 
@@ -391,7 +388,7 @@ export default function PreviewPage() {
                   (datasets ?? []).map((ds, i) => (
                     <button
                       key={ds.id || i}
-                      onClick={() => { setViewMode({ type: "raw", datasetId: ds.id }); setViewTab("data"); }}
+                      onClick={() => { setViewMode({ type: "raw", datasetId: ds.id }); }}
                       style={{
                         display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", marginBottom: 6,
                         padding: "9px 12px", borderRadius: 9, cursor: "pointer", border: "1px solid",
@@ -429,7 +426,7 @@ export default function PreviewPage() {
                         }}>
                           {/* Click group name → show unified preview */}
                           <button
-                            onClick={() => { setViewMode({ type: "unified", logicalId: ld.id }); setViewTab("data"); }}
+                            onClick={() => { setViewMode({ type: "unified", logicalId: ld.id }); }}
                             style={{
                               flex: 1, display: "flex", alignItems: "center", gap: 8, textAlign: "left",
                               padding: "9px 10px", background: "transparent", border: "none", cursor: "pointer",
@@ -477,7 +474,7 @@ export default function PreviewPage() {
                             <SourceFilesList
                               logicalId={ld.id}
                               selectedFileId={viewMode.type === "source-file" ? (viewMode as any).datasetId : null}
-                              onSelectFile={(f) => { setViewMode({ type: "source-file", datasetId: f.dataset_id, fileName: f.file_name, logicalId: ld.id }); setViewTab("data"); }}
+                              onSelectFile={(f) => { setViewMode({ type: "source-file", datasetId: f.dataset_id, fileName: f.file_name, logicalId: ld.id }); }}
                               onDeleteFiles={(deletedIds) => {
                                 if (viewMode.type === "source-file" && deletedIds.includes((viewMode as any).datasetId)) {
                                   setViewMode({ type: "unified", logicalId: ld.id });
@@ -499,7 +496,7 @@ export default function PreviewPage() {
             <div style={{ marginBottom: 16, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                 <h3 style={{ fontSize: 15, fontWeight: 700 }}>
-                  {insightsLogicalId && viewTab === "insights" ? "Insights" : "Data Preview"}
+                  Data Preview
                 </h3>
                 {viewMode.type === "unified" && (
                   <span style={{ fontSize: 12, padding: "2px 10px", borderRadius: 999, background: "rgba(167,139,250,0.12)", border: "1px solid rgba(167,139,250,0.3)", color: "#c4b5fd" }}>
@@ -525,41 +522,10 @@ export default function PreviewPage() {
               </div>
 
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                {/* Data | Insights sub-tab switcher — for unified view AND source files */}
-                {insightsLogicalId && (
-                  <div style={{ display: "flex", background: "hsl(220 15% 10%)", borderRadius: 8, padding: 3, border: "1px solid hsl(220 15% 18%)" }}>
-                    <button
-                      onClick={() => setViewTab("data")}
-                      style={{
-                        padding: "4px 14px", borderRadius: 5, fontSize: 11, fontWeight: 600, cursor: "pointer", border: "none",
-                        background: viewTab === "data" ? "rgba(96,165,250,0.15)" : "transparent",
-                        color: viewTab === "data" ? "#93c5fd" : "hsl(220 10% 50%)",
-                        transition: "all 0.15s", display: "flex", alignItems: "center", gap: 5,
-                      }}
-                    >
-                      <Database size={11} /> Data
-                    </button>
-                    <button
-                      onClick={() => setViewTab("insights")}
-                      style={{
-                        padding: "4px 14px", borderRadius: 5, fontSize: 11, fontWeight: 600, cursor: "pointer", border: "none",
-                        background: viewTab === "insights" ? "rgba(167,139,250,0.15)" : "transparent",
-                        color: viewTab === "insights" ? "#c4b5fd" : "hsl(220 10% 50%)",
-                        transition: "all 0.15s", display: "flex", alignItems: "center", gap: 5,
-                      }}
-                    >
-                      <BarChart2 size={11} /> Insights
-                    </button>
-                  </div>
-                )}
-
               </div>
             </div>
 
-            {/* ── Insights Tab ── */}
-            {insightsLogicalId && viewTab === "insights" ? (
-              <InsightsPanel logicalDatasetId={insightsLogicalId} datasetName={insightsDatasetName} datasetId={viewMode.type === "source-file" ? viewMode.datasetId : undefined} />
-            ) : isLoading ? (
+            {isLoading ? (
               <div style={{ textAlign: "center", padding: "60px 20px", color: "hsl(220 10% 45%)" }}>
                 <Loader2 size={24} style={{ margin: "0 auto 10px", display: "block" }} />
                 Loading preview…

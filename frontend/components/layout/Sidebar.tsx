@@ -7,7 +7,7 @@ import {
   Eye,
   BarChart3,
   Layers,
-  Link2,
+  // Link2,
 } from "lucide-react";
 
 const navItems = [
@@ -15,7 +15,7 @@ const navItems = [
   { href: "/mapping", label: "Profiles", icon: BookOpen, desc: "Manage schemas" },
   { href: "/preview", label: "Preview", icon: Eye, desc: "Inspect data" },
   { href: "/analytics", label: "Analytics", icon: BarChart3, desc: "Query & metrics" },
-  { href: "/compose", label: "Compose", icon: Link2, desc: "Cross-dataset views" },
+  // { href: "/compose", label: "Compose", icon: Link2, desc: "Cross-dataset views" },
 ];
 
 export default function Sidebar() {

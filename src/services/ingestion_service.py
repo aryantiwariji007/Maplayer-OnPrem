@@ -151,6 +151,7 @@ def process_single_ingestion_item(
         mapped_schema_id = None
         match_confidence = 0.0
         column_mapping_used = {}
+        schema_match_reason = ""
 
         if auto_map or logical_dataset_name:
             try:
@@ -190,6 +191,9 @@ def process_single_ingestion_item(
                     )
                 else:
                     match = resolve_best_schema(db=db, source_columns=col_dicts, sample_data=sample_data, product_id=product_id)
+
+                schema_match_reason = match.reason
+                print(f"DEBUG resolve_best_schema: type={match.schema_type}, schema={match.schema_name}, confidence={match.confidence:.2f}, reason={match.reason}")
 
                 if match.schema_type != "none" and match.column_mapping:
                     source_cols_for_mat = [{"normalized_name": c["normalized_name"], "pg_type": pg_type(c["data_type"])} for c in columns_meta]
@@ -237,6 +241,7 @@ def process_single_ingestion_item(
             "mapped_schema_id": mapped_schema_id,
             "match_confidence": match_confidence,
             "column_mapping": column_mapping_used,
+            "schema_match_reason": schema_match_reason,
             "logical_dataset_suggestions": suggestions,
         }
         return sanitize_nans(res_data)

@@ -71,6 +71,11 @@ function ResultRow({ r, onCreateSchema, onUnmap }: { r: UploadResult; onCreateSc
             {isSuccess && !r.auto_mapped && (
               <>
                 <span style={{ fontSize: 11, color: "hsl(220 10% 45%)" }}>No schema mapped</span>
+                {r.schema_match_reason && (
+                  <span style={{ fontSize: 10, color: "hsl(220 10% 38%)", fontStyle: "italic" }} title={r.schema_match_reason}>
+                    · {r.schema_match_reason.length > 60 ? r.schema_match_reason.slice(0, 60) + "…" : r.schema_match_reason}
+                  </span>
+                )}
                 {onCreateSchema && (
                   <button
                     onClick={() => onCreateSchema(r)}

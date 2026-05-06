@@ -48,7 +48,9 @@ export default function UploadPage() {
   const [pdfFiles, setPdfFiles] = useState<File[]>([]);
   const [pdfFileIdx, setPdfFileIdx] = useState(0);
   const [pdfPageNum, setPdfPageNum] = useState(1);
+  const [pdfPageInput, setPdfPageInput] = useState("1");
   const [pdfPageCount, setPdfPageCount] = useState(1);
+  const [pdfPageCountKnown, setPdfPageCountKnown] = useState(false);
   const [pdfPreviewB64, setPdfPreviewB64] = useState<string | null>(null);
   const [pdfLoadingPreview, setPdfLoadingPreview] = useState(false);
   const [pdfSchemaId, setPdfSchemaId] = useState("");
@@ -56,9 +58,12 @@ export default function UploadPage() {
   const [pdfAnalysis, setPdfAnalysis] = useState<PdfAnalyzeResponse | null>(null);
   const [pdfAnalyzing, setPdfAnalyzing] = useState(false);
   const [pdfExtracting, setPdfExtracting] = useState(false);
+  // per-file selected pages: key = stable file identity (name+lastModified), value = sorted page numbers
+  const [pdfSelectedPages, setPdfSelectedPages] = useState<Record<string, number[]>>({});
   const [results, setResults] = useState<any[]>([]);
   const [jobId, setJobId] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<any>(null);
+  const [dropzoneKey, setDropzoneKey] = useState(0);
 
   // Schema create modal state
   const [schemaModal, setSchemaModal] = useState<{ datasetId: string; defaultName: string } | null>(null);
@@ -137,6 +142,8 @@ export default function UploadPage() {
     queryKey: ["all-schemas", productId],
     queryFn: () => ingestApi.listAllSchemas(productId),
     enabled: !!productId,
+    staleTime: 0,
+    refetchOnMount: "always" as const,
   });
 
   // Poll for job status
@@ -155,6 +162,7 @@ export default function UploadPage() {
       setJobId(data.job_id);
       setActiveJob({ status: "PENDING", processed_files: 0, total_files: excelFiles.length });
       setExcelFiles([]);
+      setDropzoneKey(prev => prev + 1);
     },
     onError: (err: Error) => toast.error(err.message || "Upload failed. Check your API connection."),
   });
@@ -272,6 +280,8 @@ export default function UploadPage() {
   const staticSchemasCount = allSchemas?.filter(s => s.schema_type === "static" || !s.schema_type).length ?? 0;
 
   /* ── PDF helpers ── */
+  const pdfKey = (file: File) => `${file.name}_${file.lastModified}`;
+
   const removePdf = (idx: number) => {
     setPdfFiles(prev => prev.filter((_, i) => i !== idx));
     const nextIdx = idx < pdfFileIdx ? pdfFileIdx - 1 : Math.min(pdfFileIdx, pdfFiles.length - 2);
@@ -279,7 +289,16 @@ export default function UploadPage() {
     setPdfPreviewB64(null);
     setPdfAnalysis(null);
     setPdfPageNum(1);
+    setPdfPageInput("1");
     setPdfPageCount(1);
+    setPdfPageCountKnown(false);
+    // Drop the removed file's page selections by its stable key
+    const removedKey = pdfKey(pdfFiles[idx]);
+    setPdfSelectedPages(prev => {
+      const next = { ...prev };
+      delete next[removedKey];
+      return next;
+    });
   };
 
   const loadPdfPreview = async (file: File, page: number) => {
@@ -288,6 +307,7 @@ export default function UploadPage() {
       const res = await pdfApi.previewPage(file, page);
       setPdfPreviewB64(res.page_image_b64);
       setPdfPageCount(res.page_count);
+      setPdfPageCountKnown(true);
     } catch (e: any) {
       toast.error(e.message || "Failed to render PDF page");
     } finally {
@@ -299,6 +319,7 @@ export default function UploadPage() {
     const newPage = pdfPageNum + delta;
     if (newPage < 1 || newPage > pdfPageCount) return;
     setPdfPageNum(newPage);
+    setPdfPageInput(String(newPage));
     setPdfPreviewB64(null);
     setPdfAnalysis(null);
     loadPdfPreview(pdfFiles[pdfFileIdx], newPage);
@@ -325,17 +346,35 @@ export default function UploadPage() {
   };
 
   const runPdfExtract = async () => {
-    const file = pdfFiles[pdfFileIdx];
-    if (!file) return;
+    if (pdfFiles.length === 0) return;
     setPdfExtracting(true);
     try {
-      const res = await pdfApi.extractData(file, pdfPageNum, productId, {
-        schemaId: pdfSchemaId || undefined,
-        hint: pdfHint || undefined,
-      });
-      toast.success(`Extracted ${res.row_count} rows from page ${pdfPageNum}`);
+      let totalRows = 0;
+      let totalPages = 0;
+      // Extract all loaded PDFs in order
+      for (const file of pdfFiles) {
+        const filePages = pdfSelectedPages[pdfKey(file)] ?? [];
+        // Fall back to page 1 when no pages were explicitly selected for this file
+        const pagesToExtract = filePages.length > 0 ? filePages : [1];
+        for (const page of pagesToExtract) {
+          const res = await pdfApi.extractData(file, page, productId, {
+            schemaId: pdfSchemaId || undefined,
+            hint: pdfHint || undefined,
+          });
+          totalRows += res.row_count;
+          totalPages += 1;
+        }
+      }
+      const fileWord = pdfFiles.length > 1 ? `${pdfFiles.length} files` : "1 file";
+      toast.success(`Extracted ${totalRows} rows from ${totalPages} page${totalPages !== 1 ? "s" : ""} across ${fileWord}`);
       qc.invalidateQueries({ queryKey: ["datasets", productId] });
-      removePdf(pdfFileIdx);
+      // Clear all PDFs after successful extraction
+      setPdfFiles([]);
+      setPdfSelectedPages({});
+      setPdfFileIdx(0);
+      setPdfPreviewB64(null);
+      setPdfAnalysis(null);
+      setDropzoneKey(prev => prev + 1);
     } catch (e: any) {
       toast.error(e.message || "Extraction failed");
     } finally {
@@ -353,18 +392,27 @@ export default function UploadPage() {
             <div className="card-glass">
               <h3 style={{ fontSize: 15, fontWeight: 600, marginBottom: 16 }}>File Ingestion</h3>
               <DropZone
+                key={dropzoneKey}
                 onFilesAccepted={(incoming) => {
                   const pdfs = incoming.filter(f => f.name.toLowerCase().endsWith(".pdf"));
                   const excels = incoming.filter(f => !f.name.toLowerCase().endsWith(".pdf"));
                   if (pdfs.length > 0) {
+                    const newIdx = pdfFiles.length; // stable: current count before adding
                     setPdfFiles(prev => [...prev, ...pdfs]);
+                    setPdfFileIdx(newIdx);
                     setPdfPreviewB64(null);
                     setPdfAnalysis(null);
+                    setPdfPageNum(1);
+                    setPdfPageInput("1");
+                    loadPdfPreview(pdfs[0], 1);
                   }
                   if (excels.length > 0) setExcelFiles(excels);
                 }}
                 uploading={uploadMutation.isPending}
               />
+              <p style={{ marginTop: 8, fontSize: 11, color: "hsl(220 10% 40%)", textAlign: "center" }}>
+                Drop multiple PDFs at once to upload them all
+              </p>
 
               <div style={{ marginTop: 20, display: "flex", flexWrap: "wrap", gap: 14, alignItems: "flex-end" }}>
                 {/* Schema picker dropdown */}
@@ -430,7 +478,7 @@ export default function UploadPage() {
                     {pdfFiles.map((f, i) => (
                       <button
                         key={i}
-                        onClick={() => { if (i !== pdfFileIdx) { setPdfFileIdx(i); setPdfPageNum(1); setPdfPreviewB64(null); setPdfAnalysis(null); } }}
+                        onClick={() => { if (i !== pdfFileIdx) { setPdfFileIdx(i); setPdfPageNum(1); setPdfPageInput("1"); setPdfPreviewB64(null); setPdfAnalysis(null); loadPdfPreview(pdfFiles[i], 1); } }}
                         style={{
                           display: "flex", alignItems: "center", gap: 5, padding: "4px 10px",
                           borderRadius: 7, border: "1px solid", fontSize: 11, fontWeight: 600, cursor: "pointer",
@@ -484,75 +532,185 @@ export default function UploadPage() {
                       </div>
                     )}
 
-                    {/* Page navigation */}
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, justifyContent: "center" }}>
-                      <button
-                        onClick={() => navigatePdfPage(-1)}
-                        disabled={pdfPageNum <= 1 || pdfLoadingPreview}
-                        style={{ background: "hsl(220 15% 14%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 6, padding: "4px 10px", cursor: "pointer", color: pdfPageNum <= 1 ? "hsl(220 10% 35%)" : "hsl(220 20% 80%)", fontSize: 13, display: "flex", alignItems: "center" }}
-                      >
-                        <ChevronLeft size={14} />
-                      </button>
-                      <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                        <input
-                          type="number"
-                          min={1}
-                          max={pdfPageCount}
-                          value={pdfPageNum}
-                          onChange={(e) => {
-                            const val = parseInt(e.target.value, 10);
-                            if (!isNaN(val) && val >= 1 && val <= pdfPageCount) setPdfPageNum(val);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              const val = parseInt((e.target as HTMLInputElement).value, 10);
-                              if (!isNaN(val) && val >= 1 && val <= pdfPageCount) {
-                                setPdfPreviewB64(null);
-                                setPdfAnalysis(null);
-                                loadPdfPreview(pdfFiles[pdfFileIdx], val);
-                              }
-                            }
-                          }}
-                          onBlur={(e) => {
-                            const val = parseInt(e.target.value, 10);
-                            if (!isNaN(val) && val >= 1 && val <= pdfPageCount && val !== pdfPageNum) {
-                              setPdfPreviewB64(null);
-                              setPdfAnalysis(null);
-                              loadPdfPreview(pdfFiles[pdfFileIdx], val);
-                            }
-                          }}
-                          disabled={pdfLoadingPreview}
-                          style={{
-                            width: 48, textAlign: "center", background: "hsl(220 15% 12%)",
-                            border: "1px solid hsl(220 15% 25%)", borderRadius: 6,
-                            padding: "3px 6px", color: "hsl(220 20% 88%)", fontSize: 12,
-                            outline: "none", MozAppearance: "textfield",
-                          } as React.CSSProperties}
-                        />
-                        <span style={{ fontSize: 11, color: "hsl(220 10% 45%)" }}>/ {pdfPageCount}</span>
+                    {/* Page navigation — hidden until first preview is loaded */}
+                    {pdfPageCountKnown && (
+                      <div style={{ marginTop: 10 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "center" }}>
+                          <button
+                            onClick={() => navigatePdfPage(-1)}
+                            disabled={pdfPageNum <= 1 || pdfLoadingPreview}
+                            style={{ background: "hsl(220 15% 14%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 6, padding: "4px 10px", cursor: "pointer", color: pdfPageNum <= 1 ? "hsl(220 10% 35%)" : "hsl(220 20% 80%)", fontSize: 13, display: "flex", alignItems: "center" }}
+                          >
+                            <ChevronLeft size={14} />
+                          </button>
+                          <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                            <input
+                              type="number"
+                              min={1}
+                              max={pdfPageCount}
+                              value={pdfPageInput}
+                              onChange={(e) => setPdfPageInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  const val = parseInt(pdfPageInput, 10);
+                                  if (!isNaN(val) && val >= 1 && val <= pdfPageCount) {
+                                    setPdfPageNum(val);
+                                    setPdfPreviewB64(null);
+                                    setPdfAnalysis(null);
+                                    loadPdfPreview(pdfFiles[pdfFileIdx], val);
+                                  } else {
+                                    setPdfPageInput(String(pdfPageNum));
+                                  }
+                                }
+                              }}
+                              onBlur={() => {
+                                const val = parseInt(pdfPageInput, 10);
+                                if (!isNaN(val) && val >= 1 && val <= pdfPageCount) {
+                                  setPdfPageNum(val);
+                                  setPdfPreviewB64(null);
+                                  setPdfAnalysis(null);
+                                  loadPdfPreview(pdfFiles[pdfFileIdx], val);
+                                } else {
+                                  setPdfPageInput(String(pdfPageNum));
+                                }
+                              }}
+                              disabled={pdfLoadingPreview}
+                              style={{
+                                width: 48, textAlign: "center", background: "hsl(220 15% 12%)",
+                                border: "1px solid hsl(220 15% 25%)", borderRadius: 6,
+                                padding: "3px 6px", color: "hsl(220 20% 88%)", fontSize: 12,
+                                outline: "none", MozAppearance: "textfield",
+                              } as React.CSSProperties}
+                            />
+                            <span style={{ fontSize: 11, color: "hsl(220 10% 45%)" }}>/ {pdfPageCount}</span>
+                          </div>
+                          <button
+                            onClick={() => navigatePdfPage(1)}
+                            disabled={pdfPageNum >= pdfPageCount || pdfLoadingPreview}
+                            style={{ background: "hsl(220 15% 14%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 6, padding: "4px 10px", cursor: "pointer", color: pdfPageNum >= pdfPageCount ? "hsl(220 10% 35%)" : "hsl(220 20% 80%)", fontSize: 13, display: "flex", alignItems: "center" }}
+                          >
+                            <ChevronRight size={14} />
+                          </button>
+                          {/* Inline select-page toggle */}
+                          {(pdfSelectedPages[pdfKey(pdfFiles[pdfFileIdx])] ?? []).includes(pdfPageNum) ? (
+                            <button
+                              onClick={() => { const k = pdfKey(pdfFiles[pdfFileIdx]); setPdfSelectedPages(prev => ({ ...prev, [k]: (prev[k] ?? []).filter(x => x !== pdfPageNum) })); }}
+                              style={{ display: "flex", alignItems: "center", gap: 4, padding: "3px 10px", borderRadius: 6, border: `1px solid ${GREEN}55`, background: `${GREEN}18`, color: GREEN, fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                            >
+                              ✓ Selected
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => { const k = pdfKey(pdfFiles[pdfFileIdx]); setPdfSelectedPages(prev => ({ ...prev, [k]: [...(prev[k] ?? []), pdfPageNum].sort((a, b) => a - b) })); }}
+                              style={{ display: "flex", alignItems: "center", gap: 4, padding: "3px 10px", borderRadius: 6, border: `1px solid ${PURPLE}55`, background: `${PURPLE}18`, color: PURPLE, fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                            >
+                              <Plus size={11} /> Select
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Selected pages chips */}
+                        {(pdfSelectedPages[pdfKey(pdfFiles[pdfFileIdx])] ?? []).length > 0 && (
+                          <div style={{ marginTop: 8, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+                            <span style={{ fontSize: 10, color: "hsl(220 10% 45%)", whiteSpace: "nowrap" }}>Extract:</span>
+                            {(pdfSelectedPages[pdfKey(pdfFiles[pdfFileIdx])] ?? []).map(p => (
+                              <span key={p} style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 10, padding: "2px 7px", borderRadius: 999, background: `${PURPLE}20`, border: `1px solid ${PURPLE}44`, color: PURPLE }}>
+                                p{p}
+                                <button
+                                  onClick={() => { const k = pdfKey(pdfFiles[pdfFileIdx]); setPdfSelectedPages(prev => ({ ...prev, [k]: (prev[k] ?? []).filter(x => x !== p) })); }}
+                                  style={{ background: "none", border: "none", cursor: "pointer", padding: 0, color: PURPLE, display: "flex", lineHeight: 1 }}
+                                >
+                                  <X size={9} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <button
-                        onClick={() => navigatePdfPage(1)}
-                        disabled={pdfPageNum >= pdfPageCount || pdfLoadingPreview}
-                        style={{ background: "hsl(220 15% 14%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 6, padding: "4px 10px", cursor: "pointer", color: pdfPageNum >= pdfPageCount ? "hsl(220 10% 35%)" : "hsl(220 20% 80%)", fontSize: 13, display: "flex", alignItems: "center" }}
-                      >
-                        <ChevronRight size={14} />
-                      </button>
-                    </div>
+                    )}
                   </div>
 
                   {/* Config + Actions */}
-                  <div style={{ flex: "1 1 200px", minWidth: 200, display: "flex", flexDirection: "column", gap: 14 }}>
-                    {/* Schema picker */}
-                    <div>
-                      <label style={{ fontSize: 11, fontWeight: 600, color: "hsl(220 10% 55%)", textTransform: "uppercase", letterSpacing: "0.5px", display: "block", marginBottom: 6 }}>
-                        Target Schema
-                      </label>
+                  <div style={{ flex: "1 1 200px", minWidth: 200, display: "flex", flexDirection: "column", gap: 12 }}>
+
+                    {/* Analyze path */}
+                    <button
+                      onClick={runPdfAnalyze}
+                      disabled={!pdfPreviewB64 || pdfAnalyzing}
+                      style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "8px 14px", borderRadius: 8, border: `1px solid ${PURPLE}44`, background: `${PURPLE}10`, color: PURPLE, cursor: (!pdfPreviewB64 || pdfAnalyzing) ? "not-allowed" : "pointer", fontSize: 12, fontWeight: 600, opacity: (!pdfPreviewB64 || pdfAnalyzing) ? 0.5 : 1 }}
+                    >
+                      {pdfAnalyzing ? <><Loader2 size={12} className="spin" /> Analyzing…</> : <><Search size={12} /> Analyze &amp; Find Best Schema</>}
+                    </button>
+
+                    {/* Schema match results (ranked list) */}
+                    {pdfAnalysis && (pdfAnalysis.all_matches?.length ?? 0) > 0 && (
+                      <div style={{ borderRadius: 8, overflow: "hidden", border: "1px solid hsl(220 15% 18%)" }}>
+                        <div style={{ padding: "5px 10px", background: "hsl(220 15% 10%)", borderBottom: "1px solid hsl(220 15% 17%)", display: "flex", alignItems: "center", gap: 6 }}>
+                          <Sparkles size={10} color={PURPLE} />
+                          <span style={{ fontSize: 10, fontWeight: 600, color: "hsl(220 10% 50%)", textTransform: "uppercase", letterSpacing: "0.4px" }}>
+                            Schema Matches · {pdfAnalysis.detected_columns?.length ?? 0} columns detected
+                          </span>
+                        </div>
+                        {(pdfAnalysis.all_matches ?? []).map((m: any, i: number) => {
+                          const isSelected = pdfSchemaId === m.schema_id;
+                          const pct = Math.round((m.confidence ?? 0) * 100);
+                          const isBest = (m.confidence ?? 0) >= (pdfAnalysis.confidence_threshold ?? 0.7);
+                          return (
+                            <div
+                              key={m.schema_id}
+                              onClick={() => setPdfSchemaId(isSelected ? "" : m.schema_id)}
+                              title={m.reason}
+                              style={{
+                                display: "flex", alignItems: "center", gap: 8, padding: "7px 10px",
+                                cursor: "pointer",
+                                borderBottom: i < (pdfAnalysis.all_matches?.length ?? 0) - 1 ? "1px solid hsl(220 15% 15%)" : "none",
+                                background: isSelected ? `${PURPLE}14` : "hsl(220 15% 9%)",
+                                borderLeft: isSelected ? `2px solid ${PURPLE}` : "2px solid transparent",
+                              }}
+                            >
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ fontSize: 11, fontWeight: 600, color: isSelected ? PURPLE : isBest ? "hsl(220 20% 88%)" : "hsl(220 10% 55%)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", marginBottom: 3 }}>
+                                  {isBest && <span style={{ marginRight: 4, color: PURPLE }}>★</span>}
+                                  {m.schema_name}
+                                </div>
+                                <div style={{ height: 3, borderRadius: 999, background: "hsl(220 15% 20%)", overflow: "hidden" }}>
+                                  <div style={{ height: "100%", width: `${pct}%`, borderRadius: 999, background: isBest ? PURPLE : "hsl(220 15% 38%)", transition: "width 0.3s" }} />
+                                </div>
+                              </div>
+                              <span style={{ fontSize: 10, fontWeight: 700, color: isBest ? PURPLE : "hsl(220 10% 42%)", minWidth: 26, textAlign: "right" }}>
+                                {pct}%
+                              </span>
+                            </div>
+                          );
+                        })}
+                        {/* Detected column chips */}
+                        <div style={{ padding: "6px 10px", background: "hsl(220 15% 8%)", borderTop: "1px solid hsl(220 15% 15%)", display: "flex", flexWrap: "wrap", gap: 3 }}>
+                          {(pdfAnalysis.detected_columns ?? []).slice(0, 8).map((col: any, i: number) => (
+                            <span key={i} style={{ fontSize: 10, padding: "1px 6px", borderRadius: 999, background: `${BLUE}12`, border: `1px solid ${BLUE}28`, color: BLUE }}>
+                              {col.detected_header || col.suggested_key}
+                            </span>
+                          ))}
+                          {(pdfAnalysis.detected_columns?.length ?? 0) > 8 && (
+                            <span style={{ fontSize: 10, color: "hsl(220 10% 40%)" }}>+{(pdfAnalysis.detected_columns?.length ?? 0) - 8} more</span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Divider */}
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <div style={{ flex: 1, height: 1, background: "hsl(220 15% 18%)" }} />
+                      <span style={{ fontSize: 10, color: "hsl(220 10% 38%)", whiteSpace: "nowrap" }}>or pick a schema</span>
+                      <div style={{ flex: 1, height: 1, background: "hsl(220 15% 18%)" }} />
+                    </div>
+
+                    {/* Manual schema + extract path */}
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                       <div style={{ position: "relative" }}>
                         <select
                           value={pdfSchemaId}
                           onChange={(e) => setPdfSchemaId(e.target.value)}
-                          style={{ width: "100%", background: "hsl(220 15% 12%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 8, padding: "7px 28px 7px 10px", color: pdfSchemaId ? "hsl(220 20% 90%)" : "hsl(220 10% 45%)", fontSize: 12, outline: "none", appearance: "none", cursor: "pointer" }}
+                          style={{ width: "100%", background: "hsl(220 15% 12%)", border: `1px solid ${pdfSchemaId ? PURPLE + "55" : "hsl(220 15% 22%)"}`, borderRadius: 8, padding: "7px 28px 7px 10px", color: pdfSchemaId ? "hsl(220 20% 90%)" : "hsl(220 10% 45%)", fontSize: 12, outline: "none", appearance: "none", cursor: "pointer" }}
                         >
                           <option value="">Auto-detect (AI)</option>
                           {allSchemas?.map((s) => (
@@ -563,60 +721,23 @@ export default function UploadPage() {
                         </select>
                         <ChevronRight size={11} style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%) rotate(90deg)", color: "hsl(220 10% 45%)", pointerEvents: "none" }} />
                       </div>
-                    </div>
-
-                    {/* Hint */}
-                    <div>
-                      <label style={{ fontSize: 11, fontWeight: 600, color: "hsl(220 10% 55%)", textTransform: "uppercase", letterSpacing: "0.5px", display: "block", marginBottom: 6 }}>
-                        Hint <span style={{ fontWeight: 400, textTransform: "none" }}>(optional)</span>
-                      </label>
                       <input
                         value={pdfHint}
                         onChange={(e) => setPdfHint(e.target.value)}
-                        placeholder="e.g. Focus on the price table in the middle"
+                        placeholder="Hint (optional) — e.g. Focus on price table"
                         style={{ width: "100%", background: "hsl(220 15% 12%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 8, padding: "7px 10px", color: "hsl(220 20% 90%)", fontSize: 12, outline: "none", boxSizing: "border-box" }}
                       />
+                      <button
+                        className="btn-gradient"
+                        onClick={runPdfExtract}
+                        disabled={pdfExtracting || !pdfPreviewB64}
+                        style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "8px 16px", fontSize: 12, fontWeight: 700, opacity: (pdfExtracting || !pdfPreviewB64) ? 0.5 : 1 }}
+                      >
+                        {pdfExtracting
+                          ? <><Loader2 size={13} className="spin" /> Extracting…</>
+                          : <><Sparkles size={13} /> {pdfFiles.length > 1 ? `Extract All ${pdfFiles.length} PDFs` : "Extract & Save"}</>}
+                      </button>
                     </div>
-
-                    {/* Analyze */}
-                    <button
-                      onClick={runPdfAnalyze}
-                      disabled={!pdfPreviewB64 || pdfAnalyzing}
-                      style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 14px", borderRadius: 8, border: `1px solid ${PURPLE}44`, background: `${PURPLE}10`, color: PURPLE, cursor: (!pdfPreviewB64 || pdfAnalyzing) ? "not-allowed" : "pointer", fontSize: 12, fontWeight: 600, opacity: (!pdfPreviewB64 || pdfAnalyzing) ? 0.5 : 1 }}
-                    >
-                      {pdfAnalyzing ? <><Loader2 size={12} className="spin" /> Analyzing…</> : <><Search size={12} /> Analyze Table</>}
-                    </button>
-
-                    {/* Analysis results */}
-                    {pdfAnalysis && (
-                      <div style={{ padding: "10px 12px", borderRadius: 8, background: "hsl(220 15% 10%)", border: "1px solid hsl(220 15% 18%)" }}>
-                        <p style={{ fontSize: 11, fontWeight: 600, color: "hsl(220 10% 55%)", marginBottom: 6 }}>
-                          <Sparkles size={11} style={{ display: "inline", marginRight: 4 }} />
-                          {pdfAnalysis.detected_columns?.length ?? 0} columns detected
-                          {pdfAnalysis.best_match && ` · matched "${pdfAnalysis.best_match.schema_name}"`}
-                        </p>
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                          {(pdfAnalysis.detected_columns ?? []).slice(0, 8).map((col: any, i: number) => (
-                            <span key={i} style={{ fontSize: 10, padding: "2px 7px", borderRadius: 999, background: `${BLUE}15`, border: `1px solid ${BLUE}30`, color: BLUE }}>
-                              {col.detected_header || col.suggested_key}
-                            </span>
-                          ))}
-                          {(pdfAnalysis.detected_columns?.length ?? 0) > 8 && (
-                            <span style={{ fontSize: 10, color: "hsl(220 10% 45%)" }}>+{(pdfAnalysis.detected_columns?.length ?? 0) - 8} more</span>
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Extract & Save */}
-                    <button
-                      className="btn-gradient"
-                      onClick={runPdfExtract}
-                      disabled={pdfExtracting || !pdfPreviewB64}
-                      style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 16px", fontSize: 12, fontWeight: 700, opacity: (pdfExtracting || !pdfPreviewB64) ? 0.5 : 1 }}
-                    >
-                      {pdfExtracting ? <><Loader2 size={13} className="spin" /> Extracting…</> : <><Sparkles size={13} /> Extract & Save</>}
-                    </button>
                   </div>
                 </div>
               </div>

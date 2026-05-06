@@ -27,6 +27,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 
+from sqlalchemy.orm import selectinload
 from ..models import TargetSchema, TargetColumn, LogicalDataset, LogicalDatasetMapping, DatasetColumn
 
 
@@ -69,8 +70,10 @@ def resolve_best_schema(
 
     # ── 1. Load candidates ──────────────────────────────────────────────────
     static_schemas = db.execute(
-        select(TargetSchema).where(TargetSchema.product_id == product_id)
-    ).scalars().unique().all()
+        select(TargetSchema)
+        .where(TargetSchema.product_id == product_id)
+        .options(selectinload(TargetSchema.columns))
+    ).scalars().all()
 
     logical_datasets = db.execute(
         select(LogicalDataset).where(LogicalDataset.product_id == product_id)
@@ -271,8 +274,14 @@ def _score_static_schemas(
         for c in schema.columns:
             target_aliases_flat.extend(c.aliases or [])
 
-        # Fuzzy name matching first — used both for composite score and as Qdrant pre-filter
-        fuzzy_score = _fuzzy_match_score(source_names, target_keys + target_labels + target_aliases_flat)
+        all_target_names = target_keys + target_labels + target_aliases_flat
+
+        # Forward: how well source columns match any target name/alias
+        forward_score = _fuzzy_match_score(source_names, all_target_names)
+        # Reverse: how well each target column finds a match in source — more robust
+        # when the file has many extra columns not in the schema.
+        reverse_score = _fuzzy_match_score(all_target_names, source_names)
+        fuzzy_score = max(forward_score, reverse_score)
 
         # Qdrant vector similarity — skipped when fuzzy score is too low (short-circuit)
         qdrant_score = _qdrant_static_score(source_names, str(schema.id), fuzzy_pre_score=fuzzy_score)
@@ -280,7 +289,13 @@ def _score_static_schemas(
         # Description/name embedding similarity
         sem_score = _semantic_bag_similarity(source_bag, f"{schema.schema_name} {schema.description}")
 
-        composite = 0.3 * qdrant_score + 0.4 * fuzzy_score + 0.3 * sem_score
+        # Normalize composite so unavailable tiers (returning 0) don't dilute the score
+        tiers = [(0.4, fuzzy_score), (0.3, qdrant_score), (0.3, sem_score)]
+        active_weight = sum(w for w, s in tiers if s > 0)
+        if active_weight > 0:
+            composite = sum(w * s for w, s in tiers) / active_weight
+        else:
+            composite = 0.0
 
         if best_match is None or composite > best_match.confidence:
             best_match = SchemaMatch(
@@ -288,7 +303,7 @@ def _score_static_schemas(
                 schema_id=str(schema.id),
                 schema_name=schema.schema_name,
                 confidence=round(composite, 3),
-                reason=f"Fallback: qdrant={qdrant_score:.2f}, fuzzy={fuzzy_score:.2f}, sem={sem_score:.2f}",
+                reason=f"Fallback: qdrant={qdrant_score:.2f}, fuzzy={fuzzy_score:.2f} (fwd={forward_score:.2f}/rev={reverse_score:.2f}), sem={sem_score:.2f}",
             )
 
     return best_match
@@ -429,15 +444,24 @@ def _qdrant_static_score(source_cols: list[str], schema_id: str, fuzzy_pre_score
         return 0.0
 
 
+def _normalize_for_fuzzy(s: str) -> str:
+    """Lowercase and replace non-alphanumeric chars with spaces for fuzzy comparison."""
+    import re
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
 def _fuzzy_match_score(source_names: list[str], target_names: list[str]) -> float:
-    """Average best fuzzy match ratio across source columns."""
-    if not target_names:
+    """Average best fuzzy match ratio across source names against target names.
+    Both sides are case-normalized before comparison."""
+    if not target_names or not source_names:
         return 0.0
     try:
         from rapidfuzz import fuzz
+        norm_targets = [_normalize_for_fuzzy(t) for t in target_names if t]
         scores = []
         for src in source_names:
-            best = max(fuzz.token_sort_ratio(src, tgt) for tgt in target_names) / 100.0
+            norm_src = _normalize_for_fuzzy(src)
+            best = max(fuzz.token_sort_ratio(norm_src, tgt) for tgt in norm_targets) / 100.0
             scores.append(best)
         return sum(scores) / len(scores) if scores else 0.0
     except Exception:

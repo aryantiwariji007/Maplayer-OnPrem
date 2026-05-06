@@ -84,6 +84,7 @@ class SchemaMatchSuggestion(BaseModel):
 class PdfAnalyzeResponse(BaseModel):
     detected_columns: List[DetectedColumn]
     best_match: Optional[SchemaMatchSuggestion] = None
+    all_matches: List[SchemaMatchSuggestion] = []
     confidence_threshold: float = 0.7
 
 class TargetSchemaUpdate(BaseModel):

@@ -10,6 +10,7 @@ export interface TargetColumn {
   label: string;
   data_type: string;
   description?: string;
+  aliases?: string[];
 }
 
 export interface TargetSchemaResponse {
@@ -61,6 +62,7 @@ export interface UploadResult {
   mapped_schema_id?: string;
   match_confidence?: number;
   column_mapping?: Record<string, string>;
+  schema_match_reason?: string;
   error?: string;
 }
 
@@ -116,7 +118,7 @@ export interface MetricDefinition {
   product_id: string;
   metric_name: string;
   target_id: string;
-  target_type: "logical" | "single";
+  target_type: "logical" | "single" | "schema";
   sql_expression: string;
   created_at?: string;
 }
@@ -135,7 +137,7 @@ export interface DiscoveredMetric {
 export interface BulkSaveMetricsRequest {
   product_id: string;
   target_id: string;
-  target_type: "logical" | "single";
+  target_type: "logical" | "single" | "schema";
   metrics: DiscoveredMetric[];
 }
 
@@ -361,6 +363,7 @@ export interface SchemaMatchSuggestion {
 export interface PdfAnalyzeResponse {
   detected_columns: DetectedColumn[];
   best_match: SchemaMatchSuggestion | null;
+  all_matches: SchemaMatchSuggestion[];
   confidence_threshold: number;
 }
 
@@ -376,4 +379,24 @@ export interface TargetSchemaUpdate {
   schema_name?: string;
   description?: string;
   columns?: Omit<TargetColumn, "id" | "schema_id">[];
+}
+
+// ---- Natural Language Query ----
+export interface NLQueryRequest {
+  product_id: string;
+  question: string;
+  target_id?: string;
+  target_type?: "logical" | "single";
+}
+
+export interface NLQueryResponse {
+  sql: string;
+  table_name: string;
+  columns: string[];
+}
+
+// ---- Correlation Matrix ----
+export interface CorrelationResponse {
+  columns: string[];
+  matrix: (number | null)[][];
 }

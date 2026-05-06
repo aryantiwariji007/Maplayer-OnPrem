@@ -378,6 +378,7 @@ async def ingest_upload(
     mapped_schema_id = None
     match_confidence = 0.0
     column_mapping_used = {}
+    schema_match_reason = ""
 
     if auto_map or logical_dataset_name:
         try:
@@ -433,6 +434,7 @@ async def ingest_upload(
                     product_id=final_product_id,
                 )
 
+            schema_match_reason = match.reason
             if match.schema_type != "none" and match.column_mapping:
                 source_cols_for_mat = [
                     {"normalized_name": c["normalized_name"], "pg_type": pg_type(c["data_type"])}
@@ -466,6 +468,7 @@ async def ingest_upload(
                 mapped_schema_id = match.schema_id or match.logical_dataset_id
                 match_confidence = match.confidence
                 column_mapping_used = match.column_mapping
+                schema_match_reason = match.reason
 
                 # ── Ensure Logical Mapping Link ──
                 # If name matches a LogicalDataset for this product, always create a mapping link 
@@ -533,6 +536,7 @@ async def ingest_upload(
         "mapped_schema_id": mapped_schema_id,
         "match_confidence": match_confidence,
         "column_mapping": column_mapping_used,
+        "schema_match_reason": schema_match_reason,
         "logical_dataset_suggestions": suggestions,
     }
 
@@ -817,73 +821,133 @@ def create_logical_dataset(req: CreateLogicalDatasetRequest, db: Session = Depen
 
 @router.get("/logical-datasets")
 def list_logical_datasets(product_id: str, db: Session = Depends(get_db)):
-    """List all logical datasets for a product."""
+    """List all logical datasets for a product, including static schemas with mapped data."""
+    result = []
+
+    # Dynamic schemas (LogicalDataset records)
     lds = db.execute(
         select(LogicalDataset).where(LogicalDataset.product_id == product_id)
     ).scalars().all()
-    return [
-        {"id": ld.id, "dataset_name": ld.dataset_name, "table_name": ld.table_name, "description": ld.description, "created_at": ld.created_at}
-        for ld in lds
-    ]
+    for ld in lds:
+        result.append({
+            "id": ld.id,
+            "dataset_name": ld.dataset_name,
+            "table_name": ld.table_name,
+            "description": ld.description,
+            "created_at": ld.created_at,
+            "schema_type": "dynamic",
+        })
+
+    # Static schemas that have at least one mapped dataset
+    mapped_names = db.execute(
+        select(Dataset.mapped_schema_name).where(
+            Dataset.schema_type == "static",
+            Dataset.product_id == product_id,
+            Dataset.mapped_schema_name.isnot(None),
+        ).distinct()
+    ).scalars().all()
+
+    if mapped_names:
+        static_schemas = db.execute(
+            select(TargetSchema).where(
+                TargetSchema.product_id == product_id,
+                TargetSchema.schema_name.in_(mapped_names),
+            )
+        ).scalars().all()
+        for s in static_schemas:
+            analytics_table = f"mapped_{str(s.id).replace('-', '_')}"
+            result.append({
+                "id": s.id,
+                "dataset_name": s.schema_name,
+                "table_name": analytics_table,
+                "description": f"Static schema — {len(s.columns)} columns",
+                "created_at": s.created_at,
+                "schema_type": "static",
+            })
+
+    return result
 
 
 @router.get("/logical-datasets/{logical_dataset_id}/source-files")
 def list_logical_dataset_source_files(logical_dataset_id: str, db: Session = Depends(get_db)):
     """
-    List all physical source files (datasets) that have been mapped into a logical dataset.
-    Returns each file with its id, filename, row_count and the column_mapping applied.
+    List all physical source files mapped into a logical dataset or static schema.
     """
     ld = db.execute(select(LogicalDataset).where(LogicalDataset.id == logical_dataset_id)).scalars().first()
-    if not ld:
+
+    if ld:
+        # ── Dynamic schema path ───────────────────────────────────────────────
+        mappings = db.execute(
+            select(LogicalDatasetMapping).where(LogicalDatasetMapping.logical_dataset_id == logical_dataset_id)
+        ).scalars().all()
+
+        results = []
+        mapped_dataset_ids = set()
+
+        for m in mappings:
+            ds = db.execute(select(Dataset).where(Dataset.id == m.dataset_id)).scalars().first()
+            if ds:
+                results.append({
+                    "dataset_id": ds.id,
+                    "file_name": ds.file_name,
+                    "row_count": ds.row_count,
+                    "column_mapping": m.column_mapping,
+                    "mapped_at": m.created_at,
+                })
+                mapped_dataset_ids.add(ds.id)
+
+        # Also include static datasets that share this logical dataset's name
+        datasets_by_name = db.execute(select(Dataset).where(
+            Dataset.product_id == ld.product_id,
+            Dataset.mapped_schema_name == ld.dataset_name,
+            Dataset.schema_type == "static",
+        )).scalars().all()
+        for ds in datasets_by_name:
+            if ds.id not in mapped_dataset_ids:
+                results.append({
+                    "dataset_id": ds.id,
+                    "file_name": ds.file_name,
+                    "row_count": ds.row_count,
+                    "column_mapping": ds.column_mapping or {},
+                    "mapped_at": ds.created_at,
+                })
+
+        return results
+
+    # ── Static schema path ────────────────────────────────────────────────────
+    schema = db.execute(select(TargetSchema).where(TargetSchema.id == logical_dataset_id)).scalars().first()
+    if not schema:
         raise HTTPException(status_code=404, detail="Logical dataset not found")
 
-    mappings = db.execute(
-        select(LogicalDatasetMapping).where(LogicalDatasetMapping.logical_dataset_id == logical_dataset_id)
-    ).scalars().all()
-
-    results = []
-    mapped_dataset_ids = set()
-
-    # 1. Direct mappings via LogicalDatasetMapping
-    for m in mappings:
-        ds = db.execute(select(Dataset).where(Dataset.id == m.dataset_id)).scalars().first()
-        if ds:
-            results.append({
-                "dataset_id": ds.id,
-                "file_name": ds.file_name,
-                "row_count": ds.row_count,
-                "column_mapping": m.column_mapping,
-                "mapped_at": m.created_at,
-            })
-            mapped_dataset_ids.add(ds.id)
-
-    # 2. Add static datasets that match this LogicalDataset's name
-    #    (Handling cases where AI preferred a Static Schema with the same name)
-    datasets_by_name = db.execute(select(Dataset).where(
-        Dataset.product_id == ld.product_id,
-        Dataset.mapped_schema_name == ld.dataset_name,
-        Dataset.schema_type == 'static'
+    datasets = db.execute(select(Dataset).where(
+        Dataset.product_id == schema.product_id,
+        Dataset.mapped_schema_name == schema.schema_name,
+        Dataset.schema_type == "static",
     )).scalars().all()
 
-    for ds in datasets_by_name:
-        if ds.id not in mapped_dataset_ids:
-            results.append({
-                "dataset_id": ds.id,
-                "file_name": ds.file_name,
-                "row_count": ds.row_count,
-                "column_mapping": ds.column_mapping or {},
-                "mapped_at": ds.created_at,
-            })
-
-    return results
+    return [
+        {
+            "dataset_id": ds.id,
+            "file_name": ds.file_name,
+            "row_count": ds.row_count,
+            "column_mapping": ds.column_mapping or {},
+            "mapped_at": ds.created_at,
+        }
+        for ds in datasets
+    ]
 
 
 @router.get("/all-schemas")
 def list_all_schemas(product_id: str, db: Session = Depends(get_db)):
     """List all schemas (static and dynamic) for a product in a unified format."""
-    static_schemas = db.execute(select(TargetSchema).where(TargetSchema.product_id == product_id)).scalars().unique().all()
+    from sqlalchemy.orm import selectinload as _sil
+    static_schemas = db.execute(
+        select(TargetSchema)
+        .where(TargetSchema.product_id == product_id)
+        .options(_sil(TargetSchema.columns))
+    ).scalars().all()
     dynamic_schemas = db.execute(select(LogicalDataset).where(LogicalDataset.product_id == product_id)).scalars().all()
-    
+
     results = []
     static_schema_names = {s.schema_name for s in static_schemas}
 
@@ -893,7 +957,7 @@ def list_all_schemas(product_id: str, db: Session = Depends(get_db)):
             "schema_name": s.schema_name,
             "schema_type": "static",
             "description": s.description,
-            "columns": [{"key": c.key, "data_type": c.data_type, "required": c.required, "description": c.description} for c in s.columns],
+            "columns": [{"key": c.key, "label": c.label, "data_type": c.data_type, "required": c.required, "description": c.description, "aliases": c.aliases or []} for c in s.columns],
         })
 
     for d in dynamic_schemas:

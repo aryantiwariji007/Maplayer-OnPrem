@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 from ..database import get_db
+from sqlalchemy.orm import selectinload
 from ..models import TargetSchema, TargetColumn
 from ..schemas import TargetSchemaCreate, TargetSchemaResponse, TargetSchemaUpdate
 from ..services.qdrant_service import sync_schema_embeddings
@@ -18,8 +19,9 @@ def list_schemas(product_id: Optional[str] = None, db: Session = Depends(get_db)
     if product_id:
         stmt = stmt.where(TargetSchema.product_id == product_id)
     
-    result = db.execute(stmt)
-    schemas = result.scalars().unique().all()
+    schemas = db.execute(
+        stmt.options(selectinload(TargetSchema.columns))
+    ).scalars().all()
     return schemas
 
 @router.post("/", response_model=TargetSchemaResponse)

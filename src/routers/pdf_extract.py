@@ -22,7 +22,8 @@ from ..models import Dataset, DatasetColumn, DatasetVersion, TargetSchema
 from ..schemas import DynamicColumnDef, PdfAnalyzeResponse
 from ..services.dataset_store import create_dataset_table, insert_dataset_rows
 from ..services.gemini import analyze_pdf_table, extract_pdf_table_with_ai
-from ..services.pdf_extractor import get_page_count, render_page_to_base64
+from ..services.prism_client import upload_and_process, extract_tables_from_result
+from ..services.pdf_extractor import get_page_count, render_page_to_base64, render_page_to_pdf_b64
 from ..services.schema_inference import pg_type
 
 router = APIRouter()
@@ -83,7 +84,7 @@ async def pdf_analyze(
             detail=f"Page {page_num} is out of range. This PDF has {page_count} page(s).",
         )
 
-    page_image_b64 = render_page_to_base64(content, page_num, dpi=150)
+    page_pdf_b64 = render_page_to_pdf_b64(content, page_num)
 
     # Build compact schema descriptors for the AI prompt
     all_schemas = db.execute(
@@ -102,7 +103,7 @@ async def pdf_analyze(
         for s in all_schemas
     ]
 
-    result = analyze_pdf_table(page_image_b64, existing_schemas)
+    result = analyze_pdf_table(page_pdf_b64, existing_schemas, filename="page.pdf")
     return PdfAnalyzeResponse(**result)
 
 
@@ -120,8 +121,6 @@ async def pdf_extract(
 
     Accepts either schema_id (static schema) or dynamic_columns_json (inline column list).
     """
-    if not schema_id and not dynamic_columns_json:
-        raise HTTPException(status_code=400, detail="Provide either schema_id or dynamic_columns_json.")
     if schema_id and dynamic_columns_json:
         raise HTTPException(status_code=400, detail="Provide only one of schema_id or dynamic_columns_json.")
 
@@ -138,10 +137,46 @@ async def pdf_extract(
             detail=f"Page {page_num} is out of range. This PDF has {page_count} page(s).",
         )
 
-    page_image_b64 = render_page_to_base64(content, page_num, dpi=150)
+    page_pdf_b64 = render_page_to_pdf_b64(content, page_num)
+
+    # ── Auto-detect path (no schema_id, no dynamic_columns_json) ─────────────
+    if not schema_id and not dynamic_columns_json:
+        raw_result = upload_and_process(page_pdf_b64, filename="page.pdf")
+        tables = extract_tables_from_result(raw_result)
+        markdown = raw_result.get("markdown", "")
+
+        if tables:
+            best_table = max(tables, key=lambda t: len(t["headers"]))
+            auto_headers = best_table["headers"]
+        elif markdown.strip():
+            # Fallback: use first words from markdown as column names
+            from ..services.maintserve_client import call_maintserve, _extract_json as _mxj
+            fb_prompt = f"""Extracted PDF text:\n{markdown[:3000]}\n\nIdentify table column headers. Return ONLY: {{"headers": ["col1", ...]}} or {{"headers": []}}"""
+            fb_raw = call_maintserve([{"role": "user", "content": fb_prompt}])
+            auto_headers = (_mxj(fb_raw) or {}).get("headers") or []
+        else:
+            auto_headers = []
+
+        if not auto_headers:
+            raise HTTPException(
+                status_code=422,
+                detail="Auto-detect could not find any table columns on this page. Try selecting a schema manually or adding an extraction hint.",
+            )
+
+        schema_columns = [
+            {"key": h.lower().strip().replace(" ", "_").replace("-", "_"), "label": h, "data_type": "string", "description": "", "required": False, "format_hint": "", "examples": []}
+            for h in auto_headers
+        ]
+        schema_type_value = "dynamic"
+        mapped_schema_name = f"Auto-detected ({len(auto_headers)} columns)"
+        column_mapping = {col["key"]: col["key"] for col in schema_columns}
+        columns_meta = [
+            {"column_name": col["key"], "normalized_name": col["key"], "data_type": "string", "pg_type": "TEXT"}
+            for col in schema_columns
+        ]
 
     # ── Static schema path ────────────────────────────────────────────────────
-    if schema_id:
+    elif schema_id:
         schema = db.execute(
             select(TargetSchema).where(TargetSchema.id == schema_id)
         ).scalars().first()
@@ -212,7 +247,7 @@ async def pdf_extract(
         ]
 
     # ── Call Gemini ───────────────────────────────────────────────────────────
-    rows = extract_pdf_table_with_ai(page_image_b64, schema_columns, hint)
+    rows = extract_pdf_table_with_ai(page_pdf_b64, schema_columns, hint, filename="page.pdf")
     if not rows:
         raise HTTPException(
             status_code=422,

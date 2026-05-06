@@ -17,7 +17,7 @@ const GREEN = "#4ade80";
 
 const DATA_TYPES = ["text", "integer", "float", "boolean", "date", "time", "datetime", "json", "email", "phone"];
 
-type ColumnDraft = { key: string; data_type: string; description: string };
+type ColumnDraft = { key: string; data_type: string; description: string; aliases: string };
 
 function toLabel(key: string) {
   return key.replace(/_/g, " ").replace(/\b\w/g, (l) => l.toUpperCase());
@@ -61,11 +61,11 @@ export default function ProfilesPage() {
   // Modal state (null = closed, "create" = new, TargetSchemaResponse = editing)
   const [modal, setModal] = useState<"create" | TargetSchemaResponse | null>(null);
   const [modalName, setModalName] = useState("");
-  const [modalColumns, setModalColumns] = useState<ColumnDraft[]>([{ key: "", data_type: "text", description: "" }]);
+  const [modalColumns, setModalColumns] = useState<ColumnDraft[]>([{ key: "", data_type: "text", description: "", aliases: "" }]);
 
   const openCreate = () => {
     setModalName("");
-    setModalColumns([{ key: "", data_type: "text", description: "" }]);
+    setModalColumns([{ key: "", data_type: "text", description: "", aliases: "" }]);
     setModal("create");
   };
 
@@ -73,15 +73,15 @@ export default function ProfilesPage() {
     setModalName(schema.schema_name);
     setModalColumns(
       schema.columns.length > 0
-        ? schema.columns.map((c) => ({ key: c.key, data_type: c.data_type, description: c.description ?? "" }))
-        : [{ key: "", data_type: "text", description: "" }]
+        ? schema.columns.map((c) => ({ key: c.key, data_type: c.data_type, description: c.description ?? "", aliases: (c.aliases ?? []).join(", ") }))
+        : [{ key: "", data_type: "text", description: "", aliases: "" }]
     );
     setModal(schema);
   };
 
   const closeModal = () => setModal(null);
 
-  const addColumn = () => setModalColumns((p) => [...p, { key: "", data_type: "text", description: "" }]);
+  const addColumn = () => setModalColumns((p) => [...p, { key: "", data_type: "text", description: "", aliases: "" }]);
   const removeColumn = (idx: number) => setModalColumns((p) => p.filter((_, i) => i !== idx));
   const updateColumn = (idx: number, field: keyof ColumnDraft, value: string) => {
     setModalColumns((p) => {
@@ -102,7 +102,7 @@ export default function ProfilesPage() {
         schema_name: modalName.trim(),
         columns: modalColumns
           .filter((c) => c.key)
-          .map((c) => ({ key: c.key, label: toLabel(c.key), data_type: c.data_type, description: c.description || undefined })),
+          .map((c) => ({ key: c.key, label: toLabel(c.key), data_type: c.data_type, description: c.description || undefined, aliases: c.aliases ? c.aliases.split(",").map((a) => a.trim()).filter(Boolean) : [] })),
       }),
     onSuccess: () => {
       toast.success("Schema created");
@@ -119,7 +119,7 @@ export default function ProfilesPage() {
         schema_name: name.trim(),
         columns: columns
           .filter((c) => c.key)
-          .map((c) => ({ key: c.key, label: toLabel(c.key), data_type: c.data_type, description: c.description || undefined })),
+          .map((c) => ({ key: c.key, label: toLabel(c.key), data_type: c.data_type, description: c.description || undefined, aliases: c.aliases ? c.aliases.split(",").map((a) => a.trim()).filter(Boolean) : [] })),
       }),
     onSuccess: () => {
       toast.success("Schema updated");
@@ -336,43 +336,51 @@ export default function ProfilesPage() {
               </div>
 
               {/* Column header */}
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 120px 1fr 28px", gap: 6, marginBottom: 6, padding: "0 4px" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 110px 1fr 28px", gap: 6, marginBottom: 6, padding: "0 4px" }}>
                 {["Key (snake_case)", "Type", "Description", ""].map((h, i) => (
                   <span key={i} style={{ fontSize: 10, fontWeight: 700, color: "hsl(220 10% 45%)", textTransform: "uppercase", letterSpacing: "0.4px" }}>{h}</span>
                 ))}
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 320, overflowY: "auto" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 360, overflowY: "auto" }}>
                 {modalColumns.map((col, idx) => (
-                  <div key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 120px 1fr 28px", gap: 6, alignItems: "center" }}>
+                  <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 4, background: "hsl(220 15% 8%)", borderRadius: 8, padding: "8px 8px 6px" }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 110px 1fr 28px", gap: 6, alignItems: "center" }}>
+                      <input
+                        value={col.key}
+                        onChange={(e) => updateColumn(idx, "key", e.target.value)}
+                        placeholder="column_key"
+                        style={{ background: "hsl(220 15% 11%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 6, padding: "6px 10px", color: "hsl(220 20% 90%)", fontSize: 12, outline: "none", fontFamily: "monospace" }}
+                      />
+                      <select
+                        value={col.data_type}
+                        onChange={(e) => updateColumn(idx, "data_type", e.target.value)}
+                        style={{ background: "hsl(220 15% 11%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 6, padding: "6px 8px", color: "hsl(220 20% 90%)", fontSize: 12, outline: "none" }}
+                      >
+                        {DATA_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                      </select>
+                      <input
+                        value={col.description}
+                        onChange={(e) => updateColumn(idx, "description", e.target.value)}
+                        placeholder="Optional description"
+                        style={{ background: "hsl(220 15% 11%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 6, padding: "6px 10px", color: "hsl(220 20% 90%)", fontSize: 12, outline: "none" }}
+                      />
+                      <button
+                        onClick={() => removeColumn(idx)}
+                        disabled={modalColumns.length === 1}
+                        style={{ background: "none", border: "none", cursor: modalColumns.length === 1 ? "not-allowed" : "pointer", color: "#f87171", display: "flex", alignItems: "center", justifyContent: "center", opacity: modalColumns.length === 1 ? 0.3 : 0.6, transition: "opacity 0.1s" }}
+                        onMouseEnter={(e) => { if (modalColumns.length > 1) e.currentTarget.style.opacity = "1"; }}
+                        onMouseLeave={(e) => { if (modalColumns.length > 1) e.currentTarget.style.opacity = "0.6"; }}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
                     <input
-                      value={col.key}
-                      onChange={(e) => updateColumn(idx, "key", e.target.value)}
-                      placeholder="column_key"
-                      style={{ background: "hsl(220 15% 9%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 7, padding: "6px 10px", color: "hsl(220 20% 90%)", fontSize: 12, outline: "none", fontFamily: "monospace" }}
+                      value={col.aliases}
+                      onChange={(e) => updateColumn(idx, "aliases", e.target.value)}
+                      placeholder="Aliases: e.g. WTSRDocNumber, wtsr_doc_number (comma-separated)"
+                      style={{ background: "hsl(220 15% 11%)", border: "1px solid hsl(220 15% 19%)", borderRadius: 6, padding: "5px 10px", color: "hsl(220 20% 75%)", fontSize: 11, outline: "none", width: "100%", boxSizing: "border-box" }}
                     />
-                    <select
-                      value={col.data_type}
-                      onChange={(e) => updateColumn(idx, "data_type", e.target.value)}
-                      style={{ background: "hsl(220 15% 9%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 7, padding: "6px 8px", color: "hsl(220 20% 90%)", fontSize: 12, outline: "none" }}
-                    >
-                      {DATA_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
-                    </select>
-                    <input
-                      value={col.description}
-                      onChange={(e) => updateColumn(idx, "description", e.target.value)}
-                      placeholder="Optional description"
-                      style={{ background: "hsl(220 15% 9%)", border: "1px solid hsl(220 15% 22%)", borderRadius: 7, padding: "6px 10px", color: "hsl(220 20% 90%)", fontSize: 12, outline: "none" }}
-                    />
-                    <button
-                      onClick={() => removeColumn(idx)}
-                      disabled={modalColumns.length === 1}
-                      style={{ background: "none", border: "none", cursor: modalColumns.length === 1 ? "not-allowed" : "pointer", color: "#f87171", display: "flex", alignItems: "center", justifyContent: "center", opacity: modalColumns.length === 1 ? 0.3 : 0.6, transition: "opacity 0.1s" }}
-                      onMouseEnter={(e) => { if (modalColumns.length > 1) e.currentTarget.style.opacity = "1"; }}
-                      onMouseLeave={(e) => { if (modalColumns.length > 1) e.currentTarget.style.opacity = "0.6"; }}
-                    >
-                      <X size={14} />
-                    </button>
                   </div>
                 ))}
               </div>
